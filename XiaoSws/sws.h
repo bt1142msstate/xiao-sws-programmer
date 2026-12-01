@@ -21,3 +21,6 @@ void sws_cpu_stop();
 void sws_cpu_run();
 size_t sws_flash_read(uint32_t address, uint8_t *buffer, size_t length);
 bool sws_flash_jedec(uint8_t id[3]);
+bool sws_flash_writable();
+bool sws_flash_erase_sector(uint32_t address);
+bool sws_flash_program(uint32_t address, const uint8_t *data, size_t length);

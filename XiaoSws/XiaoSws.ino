@@ -1,11 +1,13 @@
 #include <Arduino.h>
 #include <Adafruit_TinyUSB.h>
+#include <errno.h>
 #include "sws.h"
 
-// XIAO nRF52840 USB-only Telink SWS reader. No BLE, filesystem, radio writes,
-// or access to unrelated XIAO pins. D2 is the SWS wire; D3 is optional RESET.
+// USB serial programmer. D2 is SWS and D3 is optional RESET.
 static bool attached = false;
-static char line[128];
+static bool armed = false;
+static uint32_t armedAt = 0;
+static char line[160];
 static size_t used = 0;
 static bool overflow = false;
 static uint32_t capacity = 0;
@@ -22,10 +24,18 @@ static void printHex(const uint8_t *data, size_t length) {
 static bool parseNumber(const char *text, uint32_t &value) {
   if (!text || !*text || *text == '-') return false;
   char *end = nullptr;
+  errno = 0;
   unsigned long parsed = strtoul(text, &end, 0);
-  if (!end || *end) return false;
+  if (errno || !end || *end) return false;
   value = static_cast<uint32_t>(parsed);
   return true;
+}
+
+static int hexDigit(char character) {
+  if (character >= '0' && character <= '9') return character - '0';
+  if (character >= 'a' && character <= 'f') return character - 'a' + 10;
+  if (character >= 'A' && character <= 'F') return character - 'A' + 10;
+  return -1;
 }
 
 static void handle(char *input) {
@@ -40,14 +50,15 @@ static void handle(char *input) {
   uint8_t data[64];
 
   if (!strcmp(command, "info") && !arg1) {
-    Serial.println("OK XiaoSws-reader D2=SWS D3=optional_RESET GND=GND target_power=external writes=disabled");
+    Serial.println("OK XiaoSws-programmer-v1 D2=SWS D3=optional_RESET GND=GND target_power=external writes=armed-only");
     return;
   }
 
   if (!strcmp(command, "release") && !arg1) {
-    sws_pin_idle();
+    pinMode(2, INPUT);
     pinMode(3, INPUT);
     attached = false;
+    armed = false;
     capacity = 0;
     Serial.println("OK released");
     return;
@@ -55,9 +66,10 @@ static void handle(char *input) {
 
   if (!strcmp(command, "run") && !arg1) {
     if (attached) sws_cpu_run();
-    sws_pin_idle();
+    pinMode(2, INPUT);
     pinMode(3, INPUT);
     attached = false;
+    armed = false;
     capacity = 0;
     Serial.println("OK run_requested");
     return;
@@ -65,7 +77,9 @@ static void handle(char *input) {
 
   if (!strcmp(command, "attach") && (!arg1 || !strcmp(arg1, "reset")) && !arg2) {
     attached = false;
+    armed = false;
     capacity = 0;
+    sws_pin_idle();
     if (arg1) {
       // Open-drain style reset: pull low briefly, then release; never drive high.
       digitalWrite(3, LOW);
@@ -122,6 +136,56 @@ static void handle(char *input) {
     return;
   }
 
+  if (!strcmp(command, "arm") && arg1 && !strcmp(arg1, "ALLOW_FLASH_CHANGES") &&
+      !arg2 && attached) {
+    armed = sws_flash_writable();
+    armedAt = millis();
+    Serial.println(armed ? "OK armed" : "ERR flash_protected_or_unavailable");
+    return;
+  }
+
+  const bool erase = !strcmp(command, "erase");
+  if (erase || !strcmp(command, "program")) {
+    const bool authorized = armed && millis() - armedAt < 5000;
+    armed = false; // One mutation per explicit arm, including malformed attempts.
+    if (!attached || !authorized || !parseNumber(arg1, address) || address >= capacity) {
+      Serial.println("ERR write_guard");
+      return;
+    }
+    if (erase && !arg2 && !(address & 4095) && capacity - address >= 4096) {
+      Serial.println(sws_flash_erase_sector(address) ? "OK erased" : "ERR erase_failed");
+      return;
+    }
+    if (!erase && arg2 && !extra && strlen(arg2) == sizeof(data) * 2 &&
+        !(address & 63) && capacity - address >= sizeof(data)) {
+      for (size_t i = 0; i < sizeof(data); ++i) {
+        int high = hexDigit(arg2[2 * i]), low = hexDigit(arg2[2 * i + 1]);
+        if (high < 0 || low < 0) {
+          Serial.println("ERR invalid_hex");
+          return;
+        }
+        data[i] = (high << 4) | low;
+      }
+      uint8_t check[sizeof(data)];
+      if (sws_flash_read(address, check, sizeof(check)) != sizeof(check)) {
+        Serial.println("ERR prewrite_read");
+        return;
+      }
+      for (size_t i = 0; i < sizeof(data); ++i) {
+        if ((check[i] & data[i]) != data[i]) {
+          Serial.println("ERR erase_required");
+          return;
+        }
+      }
+      bool verified = sws_flash_program(address, data, sizeof(data)) &&
+          sws_flash_read(address, check, sizeof(check)) == sizeof(check) &&
+          !memcmp(data, check, sizeof(data));
+      Serial.println(verified ? "OK programmed" : "ERR program_or_verify_failed");
+      return;
+    }
+    Serial.println("ERR write_range_or_arguments");
+    return;
+  }
   Serial.println("ERR command_or_guard");
 }
 

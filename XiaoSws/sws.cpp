@@ -222,24 +222,68 @@ bool sws_flash_jedec(uint8_t id[3]) {
   return read == 3;
 }
 
-bool sws_flash_read_status(uint8_t *status) {
+static bool readFlashStatus(uint8_t command, uint8_t &status) {
+  sws_write_u8(REG_SPI_CTRL, SPI_CS);
   sws_write_u8(REG_SPI_CTRL, 0x00);
-  sws_write_u8(REG_SPI_DATA, 0x05);
+  sws_write_u8(REG_SPI_DATA, command);
   spiAutoRead();
   sws_write_u8(0x00b3, 0x80);
-  size_t read = sws_read(REG_SPI_DATA, status, 1);
+  size_t read = sws_read(REG_SPI_DATA, &status, 1);
   sws_write_u8(0x00b3, 0x00);
   sws_write_u8(REG_SPI_CTRL, SPI_CS);
   return read == 1;
 }
 
-bool sws_flash_read_status2(uint8_t *status) {
-  sws_write_u8(REG_SPI_CTRL, 0x00);
-  sws_write_u8(REG_SPI_DATA, 0x35);
-  spiAutoRead();
-  sws_write_u8(0x00b3, 0x80);
-  size_t read = sws_read(REG_SPI_DATA, status, 1);
-  sws_write_u8(0x00b3, 0x00);
+bool sws_flash_writable() {
+  uint8_t first, second;
+  // Require an idle flash with no block protection or complement protection.
+  return readFlashStatus(0x05, first) && !(first & 0x7d) &&
+         readFlashStatus(0x35, second) && !(second & 0x40);
+}
+
+static void flashCommand(uint8_t command) {
   sws_write_u8(REG_SPI_CTRL, SPI_CS);
-  return read == 1;
+  sws_write_u8(REG_SPI_CTRL, 0);
+  sws_write_u8(REG_SPI_DATA, command);
+  sws_write_u8(REG_SPI_CTRL, SPI_CS);
+}
+
+static bool enableFlashWrite() {
+  if (!sws_flash_writable()) return false;
+  flashCommand(0x06);
+  uint8_t status;
+  if (readFlashStatus(0x05, status) && (status & 3) == 2) return true;
+  flashCommand(0x04);
+  return false;
+}
+
+static bool finishFlashWrite(uint32_t timeout) {
+  uint32_t started = millis();
+  delayMicroseconds(300);
+  do {
+    uint8_t status;
+    if (!readFlashStatus(0x05, status)) return false;
+    if (!(status & 1)) {
+      flashCommand(0x04);
+      return !(status & 2); // An accepted operation clears WEL.
+    }
+  } while (millis() - started < timeout);
+  return false;
+}
+
+bool sws_flash_erase_sector(uint32_t address) {
+  if ((address & 4095) || !enableFlashWrite()) return false;
+  spiCommandAddress(0x20, address);
+  sws_write_u8(REG_SPI_CTRL, SPI_CS);
+  return finishFlashWrite(5000);
+}
+
+bool sws_flash_program(uint32_t address, const uint8_t *data, size_t length) {
+  if (!length || length > 256 - (address & 255) || !enableFlashWrite()) return false;
+  spiCommandAddress(0x02, address);
+  sws_write_u8(0x00b3, 0x80);
+  sws_write(REG_SPI_DATA, data, length);
+  sws_write_u8(0x00b3, 0);
+  sws_write_u8(REG_SPI_CTRL, SPI_CS);
+  return finishFlashWrite(100);
 }
