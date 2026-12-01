@@ -1,0 +1,10 @@
+# Local radio dumps and build output
+*.bin
+*.hex
+*.elf
+*.map
+*.manifest.json
+build/
+build-*/
+__pycache__/
+.DS_Store
